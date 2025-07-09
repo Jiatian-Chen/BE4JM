@@ -2,7 +2,7 @@
 The BE4JM code
 
 # BE4JM code for TKDE review 
-Title: Enhancing Trust and Interest Prediction Through Balance Relationships Excitation
+Title: Enhancing Dynamic Trust and Interest Prediction by Balance Relationships Excitation
 
 
 
