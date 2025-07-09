@@ -17,7 +17,7 @@ In this paper, we reconsider the often overlooked informative relationships amon
 # Usage:
 
 We implemented the code by Python2.7, users need to convert the code into a new one if the Python version 3.x.x is considered.
-If you use python2.7.x, with tensorflow-gpu-1.12.0 (refer to the corresponding correct version of the graphics card) and tensorFlow-1.12.0 you can run the code in the directory of BE4JM. To avoid potential issues caused by device or version discrepancies, we kindly recommend running the CPU version to observe the results.
+If you use python2.7.x, with tensorflow-gpu-1.12.0 (refer to the corresponding correct version of the graphics card) and tensorFlow-1.12.0 you can run the code in the directory of BE4JM. 
 
 `entry.py --data_name=<data_name> --model_name=BE4JM --gpu=<gpu id>`
 
