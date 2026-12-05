@@ -7,7 +7,21 @@ from time import time
 from tensorflow.contrib.rnn.python.ops import rnn_cell
 #import keras
 
-class BE4JM():
+def task_attention(tf, social, rating, hidden_units=8, temperature=1.0):
+    if int(hidden_units) < 1 or float(temperature) <= 0:
+        raise ValueError('hidden_units and temperature must be positive')
+    with tf.variable_scope('adaptive_task_attention', reuse=tf.AUTO_REUSE):
+        features = tf.concat([social, rating], axis=1)
+        hidden = tf.layers.dense(features, int(hidden_units), activation=tf.nn.tanh,
+                                 name='hidden')
+        # Equal initial weights, with a trainable user-conditioned gate.
+        logits = tf.layers.dense(hidden, 2, name='logits',
+                                 kernel_initializer=tf.zeros_initializer(),
+                                 bias_initializer=tf.zeros_initializer())
+        return tf.nn.softmax(logits / float(temperature), axis=1)
+
+
+class BRAJM():
     def __init__(self, conf):
         self.conf = conf
         self.supply_set = (
@@ -1027,21 +1041,68 @@ class BE4JM():
                                 tf.math.reduce_mean( (tf.math.square(self.labels_input - self.r_eva_prediction)),0 )
                                 )
         
-        # RATING LOSS 
-        self.r_loss = tf.nn.l2_loss(self.labels_input - self.prediction) #+ self.conf.r_reg*(tf.nn.l2_loss(latest_user_latent) + tf.nn.l2_loss(latest_item_latent))
+        # Original L2 calculations, preserved exactly in the original branch.
+        self.r_loss = tf.nn.l2_loss(self.labels_input - self.prediction)
         self.test_loss = tf.nn.l2_loss(self.labels_input - self.r_eva_prediction)
-
-        # SOCIAL LOSS 
-        self.s_loss = tf.nn.l2_loss(self.s_labels_input - self.s_prediction) #+ self.conf.s_reg*(tf.nn.l2_loss(latest_user1_latent) + tf.nn.l2_loss(latest_user2_latent))
-        #self.s_loss = tf.reduce_sum(tf.contrib.keras.losses.binary_crossentropy(self.s_labels_input, self.s_prediction))
-
+        self.s_loss = tf.nn.l2_loss(self.s_labels_input - self.s_prediction)
         self.s_test_loss = tf.nn.l2_loss(self.s_labels_input - self.s_eva_prediction)
-        #self.s_test_loss = tf.reduce_sum(tf.contrib.keras.losses.binary_crossentropy(self.s_labels_input, self.s_eva_prediction))
+        self.use_adaptive_task_weights = bool(
+            getattr(self.conf, 'use_adaptive_task_weights', True))
+        self.task_weight_snapshot_indices = tf.placeholder(
+            tf.int32, [None, 2], name='task_weight_snapshot_indices')
 
-        # TOTAL LOSS
-        #self.total_loss = cost1 + cost2
-        #权重设置
-        self.total_loss = self.s_loss + self.r_loss
+        if self.use_adaptive_task_weights:
+            # Adaptive ONLY: mean per-example half-squared losses in each task.
+            s_errors = 0.5 * tf.square(self.s_labels_input - self.s_prediction)
+            r_errors = 0.5 * tf.square(self.labels_input - self.prediction)
+            self.s_loss = tf.reduce_mean(s_errors)
+            self.r_loss = tf.reduce_mean(r_errors)
+
+            # Align by the same source user/time; task batches need not match.
+            width = self.conf.total_len + 1
+            social_keys = tf.reshape(self.user1_input * width + self.s_stamp_input, [-1])
+            rating_keys = tf.reshape(self.user_input * width + self.r_stamp_input, [-1])
+            unique_keys, inverse = tf.unique(tf.concat([social_keys, rating_keys], axis=0))
+            pairs = tf.stack([unique_keys // width, unique_keys % width], axis=1)
+            social_groups = inverse[:tf.size(social_keys)]
+            rating_groups = inverse[tf.size(social_keys):]
+
+            def attention_for_pairs(indices):
+                return task_attention(
+                    tf, tf.gather_nd(self.final_social_user_embedding, indices),
+                    tf.gather_nd(self.final_user_embedding, indices),
+                    hidden_units=getattr(self.conf, 'task_attention_hidden', 8),
+                    temperature=getattr(self.conf, 'task_attention_temperature', 1.0))
+
+            self.task_weights = attention_for_pairs(pairs)
+            social_weights = tf.gather(self.task_weights[:, 0], social_groups)
+            rating_weights = tf.gather(self.task_weights[:, 1], rating_groups)
+            self.weighted_s_loss = tf.reduce_mean(
+                tf.reshape(social_weights, [-1, 1]) * s_errors)
+            self.weighted_r_loss = tf.reduce_mean(
+                tf.reshape(rating_weights, [-1, 1]) * r_errors)
+            self.data_loss = self.weighted_s_loss + self.weighted_r_loss
+            self.task_weight_reg_strength = float(getattr(self.conf, 'task_weight_reg', 0.1))
+            if self.task_weight_reg_strength < 0:
+                raise ValueError('task_weight_reg must be nonnegative')
+            # 2*mean over both columns = mean of each pair's squared-deviation SUM.
+            self.task_weight_regularizer = 2.0 * tf.reduce_mean(
+                tf.square(self.task_weights - 0.5))
+            self.task_weight_penalty = self.task_weight_reg_strength * self.task_weight_regularizer
+            self.total_loss = self.data_loss + self.task_weight_penalty
+            self.task_weight_snapshot = attention_for_pairs(self.task_weight_snapshot_indices)
+        else:
+            # Original ONLY: SUM losses, coefficients 1 and 1, no attention
+            # variables, no new normalization, and no weight regularization.
+            self.total_loss = self.s_loss + self.r_loss
+            self.data_loss = self.total_loss
+            self.weighted_s_loss = self.s_loss
+            self.weighted_r_loss = self.r_loss
+            self.task_weight_regularizer = tf.constant(0.0, dtype=tf.float32)
+            self.task_weight_penalty = tf.constant(0.0, dtype=tf.float32)
+            # Log the ACTUAL original coefficients (1,1), not normalized 0.5s.
+            self.task_weight_snapshot = tf.ones(
+                [tf.shape(self.task_weight_snapshot_indices)[0], 2], dtype=tf.float32)
 
         # OPTIMIZATION 
         #self.opt_loss = tf.nn.l2_loss(self.labels_input - self.prediction)
@@ -1119,6 +1180,11 @@ class BE4JM():
             's_eva': self.s_eva_prediction, 
             #'s_prediction': self.s_predict_vector,
             'total_train_loss': self.total_loss,
+            'data_loss': self.data_loss,
+            'task_weight_regularizer': self.task_weight_regularizer,
+            'task_weight_penalty': self.task_weight_penalty,
+            'weighted_s_loss': self.weighted_s_loss,
+            'weighted_r_loss': self.weighted_r_loss,
             'rmse': self.rmse,
             's_loss': self.s_loss,
             'r_loss': self.r_loss,
