@@ -12,34 +12,6 @@ os.environ['TF_CPP_MIN_LOG_LEVEL'] = '3' #ignore the warnings
 
 from Logging import Logging
 
-def collect_training_pairs(destination, users, stamps):
-    users = np.asarray(users).reshape(-1)
-    stamps = np.asarray(stamps).reshape(-1)
-    if len(users) != len(stamps):
-        raise ValueError('user and timestamp lengths differ')
-    destination.update((int(u), int(t)) for u, t in zip(users, stamps))
-
-
-def weight_statistics(weights, expected_sum=1.0):
-    weights = np.asarray(weights, dtype=np.float64)
-    if weights.ndim != 2 or weights.shape[1] != 2 or len(weights) == 0:
-        raise ValueError('Expected nonempty [N,2] task weights')
-    if not np.isfinite(weights).all() or (weights < 0).any():
-        raise ValueError('Invalid task weights')
-    if not np.allclose(weights.sum(axis=1), expected_sum, atol=1e-6):
-        raise ValueError('Task weights have an unexpected coefficient sum')
-    social = weights[:, 0]
-    return dict(social_weight_mean=float(social.mean()),
-                social_weight_std=float(social.std()),
-                social_weight_min=float(social.min()),
-                social_weight_max=float(social.max()),
-                social_weight_p05=float(np.percentile(social, 5)),
-                social_weight_p95=float(np.percentile(social, 95)),
-                rating_weight_mean=float(weights[:, 1].mean()),
-                weight_pair_count=len(weights))
-
-
-
 def start(conf, data, model, evaluate):
     log_dir = os.path.join(os.getcwd(), 'log')
     if not os.path.exists(log_dir):
@@ -133,13 +105,12 @@ def start(conf, data, model, evaluate):
     # set debug_flag=0, doesn't print any results
     log = Logging(log_path)
     log.record('Following will output the evaluation of the model:')
-    adaptive_enabled = bool(getattr(conf, 'use_adaptive_task_weights', True))
-    log.record('Task weighting version=%s loss_reduction=%s reg=%s hidden=%s temperature=%s' %
-               ('adaptive' if adaptive_enabled else 'original_l2',
-                'per-task sample mean' if adaptive_enabled else 'original half squared-error sum',
-                getattr(conf, 'task_weight_reg', 0.1) if adaptive_enabled else 0.0,
-                getattr(conf, 'task_attention_hidden', 8),
-                getattr(conf, 'task_attention_temperature', 1.0)))
+    log.record('Task weighting adaptive=%s reg=%s' %
+               (model.use_adaptive_task_weights,
+                getattr(conf, 'task_weight_reg', 0.001) if model.use_adaptive_task_weights else 0.0))
+    initial_weights = sess.run(model.task_weight_snapshot)
+    log.record('TASK_WEIGHT_INITIAL social_weight=%.10f rating_weight=%.10f' %
+               (initial_weights[0], initial_weights[1]))
 
     
     # Start Training !!!
@@ -148,7 +119,6 @@ def start(conf, data, model, evaluate):
         tmp_train_loss = []
         tmp_r_loss = []
         tmp_s_loss = []
-        epoch_pairs = set()
         tmp_weight_regularizer = []
         tmp_weight_penalty = []
         t0 = time()
@@ -173,11 +143,6 @@ def start(conf, data, model, evaluate):
      
             flag = 1
 
-            # Associate tasks by the same source user and time, not batch row.
-            collect_training_pairs(epoch_pairs, train_feed_dict[model.user1_input],
-                                   train_feed_dict[model.s_stamp_input])
-            collect_training_pairs(epoch_pairs, train_feed_dict[model.user_input],
-                                   train_feed_dict[model.r_stamp_input])
             output = model.map_dict['out']
             fetches = dict((key, output[key]) for key in [
                 'total_train_loss', 'r_loss', 's_loss',
@@ -206,7 +171,7 @@ def start(conf, data, model, evaluate):
 
             print("low_att_user_item_mean:", low_att_user_item[0])
             print("low_att_user_item_var:", low_att_user_item[1])
-        if not tmp_train_loss or not epoch_pairs:
+        if not tmp_train_loss:
             raise RuntimeError('No training batches in epoch %s' % epoch)
         #set_trace()
         print(np.mean(low_att_user_item[0]),np.mean(low_att_user_item[1]))
@@ -219,27 +184,16 @@ def start(conf, data, model, evaluate):
         print("social loss:%f"%(np.mean(tmp_s_loss)))
         #print train_loss
         
-        # One trajectory record per epoch in the ORIGINAL log file. Losses
-        # are online pre-update batch objectives; weights are a fresh snapshot
-        # AFTER the epoch, equal-weighted over unique TRAINING user/time pairs.
-        pairs = np.asarray(sorted(epoch_pairs), dtype=np.int32)
-        weights = sess.run(model.task_weight_snapshot, feed_dict={
-            model.task_weight_snapshot_indices: pairs})
-        stats = weight_statistics(
-            weights, expected_sum=1.0 if model.use_adaptive_task_weights else 2.0)
+        # Batch objectives are recorded before their updates; take the global
+        # weight snapshot after all updates in this epoch.
+        weights = sess.run(model.task_weight_snapshot)
         log.record('TASK_WEIGHT_HISTORY epoch=%d total_loss_mean=%.10f '
                    'total_loss_sum=%.10f social_weight_mean=%.10f '
-                   'social_weight_std=%.10f social_weight_min=%.10f '
-                   'social_weight_max=%.10f social_weight_p05=%.10f '
-                   'social_weight_p95=%.10f rating_weight_mean=%.10f '
-                   'weight_regularizer=%.10f weight_penalty=%.10f '
-                   'user_time_count=%d batches=%d' %
+                   'rating_weight_mean=%.10f weight_regularizer=%.10f '
+                   'weight_penalty=%.10f batches=%d' %
                    (epoch, train_loss, np.sum(tmp_train_loss),
-                    stats['social_weight_mean'], stats['social_weight_std'],
-                    stats['social_weight_min'], stats['social_weight_max'],
-                    stats['social_weight_p05'], stats['social_weight_p95'],
-                    stats['rating_weight_mean'], np.mean(tmp_weight_regularizer),
-                    np.mean(tmp_weight_penalty), stats['weight_pair_count'],
+                    weights[0], weights[1],
+                    np.mean(tmp_weight_regularizer), np.mean(tmp_weight_penalty),
                     len(tmp_train_loss)))
 
         # compute val loss and test loss
