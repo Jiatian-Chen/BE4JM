@@ -6,7 +6,7 @@ from ParserConf import ParserConf
 from DataUtil import DataUtil
 from Evaluate import Evaluate
 
-from BRAJM_github import BRAJM
+from BE4JM import BE4JM
 
 from ipdb import set_trace
 
@@ -16,12 +16,9 @@ def executeTrainModel(config_path, model_name):
     #print('System start to prepare parser config file...')
     conf = ParserConf(config_path)
     conf.parserConf()
-    # Two versions only: False = ORIGINAL L2 SUM, True = ADAPTIVE weighted MEAN.
-    # Existing command-line invocation and project imports are unchanged.
+    # False: original L2 sum. True: adaptive weighted mean.
     conf.use_adaptive_task_weights = True
-    conf.task_weight_reg = 0.1
-    conf.task_attention_hidden = 8
-    conf.task_attention_temperature = 1.0
+    conf.task_weight_reg = 0.001
 
     #set_trace()
     print(conf.topk)
@@ -38,7 +35,7 @@ def executeTrainModel(config_path, model_name):
 
     evaluate = Evaluate(conf)
 
-    import train_github as starter
+    import train as starter
     starter.start(conf, data, model, evaluate)
 
 if __name__ == "__main__":
@@ -58,3 +55,4 @@ if __name__ == "__main__":
     config_path = os.path.join(os.getcwd(), 'conf/%s_%s.ini' % (data_name, model_name))
 
     executeTrainModel(config_path, model_name)
+vvvvvvvvvvvvvvvvvvvvvvvvvvvvv
